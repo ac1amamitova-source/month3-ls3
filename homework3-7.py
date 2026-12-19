@@ -6,11 +6,12 @@ import aiosqlite
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import Message
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -24,7 +25,7 @@ class AddPurchase(StatesGroup):
     quantity = State()
 
 
-# ---------- База данных ----------
+
 
 async def init_db():
     async with aiosqlite.connect(DB_PATH) as db:
@@ -55,7 +56,7 @@ async def get_purchases(user_id: int):
     async with aiosqlite.connect(DB_PATH) as db:
         cursor = await db.execute(
             """
-            SELECT title, quantity
+            SELECT id, title, quantity
             FROM purchases
             WHERE user_id = ?
             ORDER BY id
@@ -65,7 +66,43 @@ async def get_purchases(user_id: int):
         return await cursor.fetchall()
 
 
-# ---------- Обработчики ----------
+async def delete_purchase(user_id: int, purchase_id: int):
+    # user_id в условии: удалить можно только свою покупку
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute(
+            "DELETE FROM purchases WHERE id = ? AND user_id = ?",
+            (purchase_id, user_id),
+        )
+        await db.commit()
+        return cursor.rowcount
+
+
+async def render_list(user_id: int):
+    """Возвращает текст списка и клавиатуру с кнопками «Удалить»."""
+    purchases = await get_purchases(user_id)
+
+    if not purchases:
+        return "Список пуст. Добавьте покупку командой /add.", None
+
+    lines = []
+    rows = []
+    for i, (purchase_id, title, quantity) in enumerate(purchases, start=1):
+        lines.append(f"{i}. {html.escape(title)} — {quantity} шт.")
+        short = title if len(title) <= 25 else title[:24] + "…"
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"Удалить: {i}. {short}",
+                    callback_data=f"del:{purchase_id}",
+                )
+            ]
+        )
+
+    text = "<b>Ваши покупки:</b>\n" + "\n".join(lines)
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+
 
 @dp.message(CommandStart())
 async def start(message: Message, state: FSMContext):
@@ -85,7 +122,7 @@ async def cancel(message: Message, state: FSMContext):
         return
 
     await state.clear()
-    await message.answer("Действие отменено.")
+    await message.answer("Добавление отменено.")
 
 
 @dp.message(Command("add"))
@@ -119,9 +156,7 @@ async def process_quantity(message: Message, state: FSMContext):
     data = await state.get_data()
     await add_purchase(message.from_user.id, data["title"], int(text))
     await state.clear()
-    await message.answer(
-        f"Добавлено: {html.escape(data['title'])} — {text} шт."
-    )
+    await message.answer(f"Добавлено: {html.escape(data['title'])} — {text} шт.")
 
 
 @dp.message(AddPurchase.title)
@@ -133,20 +168,27 @@ async def wrong_input(message: Message):
 @dp.message(Command("list"))
 async def show_list(message: Message, state: FSMContext):
     await state.clear()
-    purchases = await get_purchases(message.from_user.id)
+    text, keyboard = await render_list(message.from_user.id)
+    await message.answer(text, reply_markup=keyboard)
 
-    if not purchases:
-        await message.answer("Список пуст. Добавьте покупку командой /add.")
+
+@dp.callback_query(F.data.startswith("del:"))
+async def delete_callback(callback: CallbackQuery):
+    raw_id = callback.data.split(":", maxsplit=1)[1]
+    if not raw_id.isdigit():
+        await callback.answer("Некорректная кнопка.", show_alert=True)
         return
 
-    lines = [
-        f"{i}. {html.escape(title)} — {quantity} шт."
-        for i, (title, quantity) in enumerate(purchases, start=1)
-    ]
-    await message.answer("<b>Ваши покупки:</b>\n" + "\n".join(lines))
+    deleted = await delete_purchase(callback.from_user.id, int(raw_id))
+    await callback.answer("Покупка удалена." if deleted else "Эта покупка уже удалена.")
 
 
-# ---------- Запуск ----------
+    text, keyboard = await render_list(callback.from_user.id)
+    try:
+        await callback.message.edit_text(text, reply_markup=keyboard)
+    except TelegramBadRequest:
+        pass  
+
 
 async def main():
     token = os.getenv("BOT_TOKEN")
